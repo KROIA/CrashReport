@@ -550,8 +550,14 @@ namespace CrashReport
 		ULONG stackGuarantee = 256 * 1024;
 		SetThreadStackGuarantee(&stackGuarantee);
 
-		// Force termination-on-corruption so heap corruption raises a clean
-		// STATUS_HEAP_CORRUPTION exception that the SEH filter can catch.
+		// Force termination-on-corruption so heap corruption surfaces as a
+		// deterministic STATUS_HEAP_CORRUPTION rather than silent damage.
+		//
+		// Note what this flag does NOT do: it makes the heap manager fail
+		// *fast*. RtlReportFatalFailure tears the process down without walking
+		// the SEH chain, so SetUnhandledExceptionFilter never runs for this
+		// crash class. Only the vectored handler below sees it — which is why
+		// heap corruption is handled there, not in the UEF.
 		HeapSetInformation(GetProcessHeap(),
 			HeapEnableTerminationOnCorruption,
 			nullptr, 0);
@@ -564,15 +570,33 @@ namespace CrashReport
 		// any SEH frame.
 		SetUnhandledExceptionFilter(ExceptionHandlerCallback);
 		AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* p) -> LONG {
-			// Only handle stack overflow here; everything else continues
-			// through the normal SEH chain to SetUnhandledExceptionFilter.
-			if (p && p->ExceptionRecord &&
-				p->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+			// Handled here rather than in the UEF: both of these crash classes
+			// never reach SetUnhandledExceptionFilter.
+			//  - Stack overflow: some host runtimes (CLR, certain CRT versions)
+			//    install SEH frames that swallow it first.
+			//  - Heap corruption: HeapEnableTerminationOnCorruption makes the
+			//    heap manager fail fast, bypassing the SEH chain entirely.
+			// Everything else continues down the normal chain to the UEF.
+			if (!p || !p->ExceptionRecord)
+				return EXCEPTION_CONTINUE_SEARCH;
+
+			const DWORD code = p->ExceptionRecord->ExceptionCode;
+
+			if (code == EXCEPTION_STACK_OVERFLOW)
 			{
 				_resetstkoflw();
 				ExeptionHandlerInternal::onException(p);
 				ExitProcess(1);
 			}
+
+			if (code == STATUS_HEAP_CORRUPTION)
+			{
+				// The process heap is known-broken. onException and everything
+				// below it must stay allocation-free; see generateCrashDump.
+				ExeptionHandlerInternal::onException(p);
+				ExitProcess(1);
+			}
+
 			return EXCEPTION_CONTINUE_SEARCH;
 		});
 
@@ -601,6 +625,7 @@ namespace CrashReport
 
 		ExceptionHandler& handler = ExceptionHandler::instance();
 		handler.m_crashExportPath = crashExportPath;
+		handler.buildCrashPaths();
 	}
 
 	void ExceptionHandler::setExceptionCallback(ExceptionCallback callback)
@@ -652,8 +677,12 @@ namespace CrashReport
 		// Ensure only one thread processes the crash
 		if (!tryAcquireCrashLock())
 		{
-			// Another thread is already handling a crash, wait indefinitely
-			Sleep(INFINITE);
+			// Another thread is already reporting. Give it time to finish and
+			// call exit(), then leave — but never park forever: an unbounded
+			// Sleep here wedges the entire process if the winner dies before
+			// exiting, which is exactly how the stack-overflow worker can fail.
+			Sleep(10000);
+			ExitProcess(1);
 			return;
 		}
 
@@ -671,7 +700,11 @@ namespace CrashReport
 			HANDLE hThread = CreateThread(nullptr, 0, stackOverflowWorker, &ctx, 0, nullptr);
 			if (hThread)
 			{
-				WaitForSingleObject(hThread, INFINITE);
+				// Bounded wait: the worker normally never returns (it calls
+				// exit()), so this is purely a safety net. An unbounded wait
+				// here means any stall in the worker hangs the crashing process
+				// forever — worse than shipping a partial report.
+				WaitForSingleObject(hThread, 30000);
 				CloseHandle(hThread);
 			}
 			if (ctx.doneEvent) CloseHandle(ctx.doneEvent);
@@ -704,8 +737,12 @@ namespace CrashReport
 		bool alreadyInHandler = (InterlockedCompareExchange(&s_insideCrashHandler, 1, 1) == 1);
 		if (!alreadyInHandler && !tryAcquireCrashLock())
 		{
-			// Another thread is already handling a crash, wait indefinitely
-			Sleep(INFINITE);
+			// Another thread is already reporting. Give it time to finish and
+			// call exit(), then leave — but never park forever: an unbounded
+			// Sleep here wedges the entire process if the winner dies before
+			// exiting, which is exactly how the stack-overflow worker can fail.
+			Sleep(10000);
+			ExitProcess(1);
 		}
 
 		ExceptionHandler& inst = ExceptionHandler::instance();
@@ -748,7 +785,9 @@ namespace CrashReport
 	{
 		if (!tryAcquireCrashLock())
 		{
-			Sleep(INFINITE);
+			// Bounded park, then leave; see the note in onException.
+			Sleep(10000);
+			ExitProcess(1);
 		}
 
 		std::fprintf(stderr, "Pure virtual function call detected\n");
@@ -768,7 +807,9 @@ namespace CrashReport
 
 		if (!tryAcquireCrashLock())
 		{
-			Sleep(INFINITE);
+			// Bounded park, then leave; see the note in onException.
+			Sleep(10000);
+			ExitProcess(1);
 		}
 
 		std::fprintf(stderr, "Invalid parameter detected in function %S\n", function ? function : L"unknown");
@@ -782,7 +823,9 @@ namespace CrashReport
 	{
 		if (!tryAcquireCrashLock())
 		{
-			Sleep(INFINITE);
+			// Bounded park, then leave; see the note in onException.
+			Sleep(10000);
+			ExitProcess(1);
 		}
 
 		std::fprintf(stderr, "Memory allocation failure: new handler called\n");
@@ -792,21 +835,17 @@ namespace CrashReport
 
 	void ExceptionHandler::generateCrashDump(EXCEPTION_POINTERS* pExceptionPointers)
 	{
-		std::string exeName = m_crashExportPath+"\\"+getExeName() + ".dmp";
-		LPSTR lpSTR_exeName = const_cast<char*>(exeName.c_str());
-		std::wstring wPath = std::wstring(m_crashExportPath.begin(), m_crashExportPath.end());
-		// Attempt to create the directory
-		CreateDirectoryW(wPath.c_str(), NULL);
+		// Allocation-free from here on. This runs with a possibly-corrupt heap
+		// (heap corruption is one of the crashes we must report), so every path
+		// was pre-built in setup() and we only call Win32 with fixed buffers.
+		// A single std::string temporary here destructs into RtlFreeHeap, which
+		// re-detects the damaged arena and terminates the process mid-handler.
+		if (m_dumpPath[0] == '\0')
+			return;
 
-		// check QT5 or QT6
-#if defined(QT_VERSION) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-		// For Windows
-		std::wstring wExeName = std::wstring(lpSTR_exeName, lpSTR_exeName + strlen(lpSTR_exeName));
-		HANDLE hDumpFile = CreateFile(wExeName.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-#else
-		// For Windows
-		HANDLE hDumpFile = CreateFile(lpSTR_exeName, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-#endif 
+		CreateDirectoryA(m_exportDir, NULL);
+
+		HANDLE hDumpFile = CreateFileA(m_dumpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
 		if (hDumpFile != INVALID_HANDLE_VALUE) {
 			MINIDUMP_EXCEPTION_INFORMATION minidumpInfo;
@@ -820,13 +859,121 @@ namespace CrashReport
 			CloseHandle(hDumpFile);
 		}
 	}
+	// Minimal, allocation-free crash report.
+	//
+	// Nothing in here touches the heap: fixed stack buffers, manual integer
+	// formatting, CaptureStackBackTrace (which writes into a caller-provided
+	// array) and raw WriteFile. No STL, no DbgHelp — DbgHelp allocates
+	// internally, so it cannot be trusted once the heap is corrupt.
+	//
+	// Addresses are unsymbolicated. That is acceptable: the .dmp written just
+	// before this carries the symbols, and an unsymbolicated report is still
+	// vastly better than the empty file we used to produce.
+	void ExceptionHandler::saveMinimalStackTrace(EXCEPTION_POINTERS* pExceptionPointers)
+	{
+		if (m_stackPath[0] == '\0')
+			return;
+
+		CreateDirectoryA(m_exportDir, NULL);
+
+		HANDLE file = CreateFileA(m_stackPath, GENERIC_WRITE, 0, NULL,
+			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (file == INVALID_HANDLE_VALUE)
+			return;
+
+		// Local helpers; no captures, so no allocation.
+		struct W
+		{
+			HANDLE h;
+			void str(const char* s) const
+			{
+				DWORD len = 0, written = 0;
+				while (s[len]) ++len;
+				WriteFile(h, s, len, &written, NULL);
+			}
+			void hex(ULONG64 v) const
+			{
+				char buf[19];
+				buf[0] = '0'; buf[1] = 'x';
+				for (int i = 0; i < 16; ++i)
+					buf[2 + i] = "0123456789ABCDEF"[(v >> ((15 - i) * 4)) & 0xF];
+				buf[18] = '\0';
+				str(buf);
+			}
+			void dec(ULONG64 v) const
+			{
+				char buf[21];
+				int i = 20;
+				buf[i--] = '\0';
+				if (v == 0) buf[i--] = '0';
+				while (v) { buf[i--] = static_cast<char>('0' + (v % 10)); v /= 10; }
+				str(buf + i + 1);
+			}
+		};
+		const W w{ file };
+
+		w.str("================================================================\r\n");
+		w.str("                  CRASH REPORT (MINIMAL)\r\n");
+		w.str("================================================================\r\n");
+		w.str("The full report could not be produced - the process heap was\r\n");
+		w.str("unusable. Addresses below are unsymbolicated; load the .dmp\r\n");
+		w.str("next to this file in a debugger to resolve them.\r\n\r\n");
+
+		w.str("Crashed Thread ID:   "); w.dec(GetCurrentThreadId()); w.str("\r\n");
+
+		if (pExceptionPointers && pExceptionPointers->ExceptionRecord)
+		{
+			const EXCEPTION_RECORD* rec = pExceptionPointers->ExceptionRecord;
+			w.str("Exception Code:      "); w.hex(rec->ExceptionCode); w.str("\r\n");
+			w.str("Exception Address:   "); w.hex((ULONG64)rec->ExceptionAddress); w.str("\r\n");
+
+			// For AV and heap corruption the parameters carry the faulting
+			// address and the access type - the most useful fields we have.
+			for (DWORD i = 0; i < rec->NumberParameters && i < EXCEPTION_MAXIMUM_PARAMETERS; ++i)
+			{
+				w.str("  Parameter["); w.dec(i); w.str("]:     ");
+				w.hex(rec->ExceptionInformation[i]); w.str("\r\n");
+			}
+		}
+
+		w.str("\r\n------ Return Addresses ------\r\n");
+		void* frames[MAX_FRAMES];
+		const WORD count = CaptureStackBackTrace(0, MAX_FRAMES, frames, NULL);
+		for (WORD i = 0; i < count; ++i)
+		{
+			w.str("  ["); w.dec(i); w.str("] "); w.hex((ULONG64)frames[i]); w.str("\r\n");
+		}
+
+		w.str("================================================================\r\n");
+
+		FlushFileBuffers(file);
+		CloseHandle(file);
+	}
+
 	void ExceptionHandler::saveStackTrace(EXCEPTION_POINTERS* pExceptionPointers)
 	{
+		// Write the allocation-free report first. If the rich report below
+		// succeeds it overwrites this file; if the heap is too broken for STL or
+		// DbgHelp, this is what survives. Previously that case produced nothing.
+		saveMinimalStackTrace(pExceptionPointers);
+
+		// The rich body allocates, so a corrupt heap can fault or fastfail
+		// inside it. Contain that here rather than losing the whole report.
+		__try
+		{
+			saveStackTraceRich(pExceptionPointers);
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			// Minimal report is already on disk; nothing further is safe to do.
+		}
+	}
+
+	void ExceptionHandler::saveStackTraceRich(EXCEPTION_POINTERS* pExceptionPointers)
+	{
 		//STACK_WATCHER_FUNC;
-		std::string filePath = m_crashExportPath + "\\" + getExeName() + "_stack.txt";
-		std::wstring wPath = std::wstring(m_crashExportPath.begin(), m_crashExportPath.end());
-		// Attempt to create the directory
-		CreateDirectoryW(wPath.c_str(), NULL);
+		// Paths are pre-built (see buildCrashPaths); no allocation needed here.
+		CreateDirectoryA(m_exportDir, NULL);
 		std::stringstream stream;
 
 		// === Header: banner ===
@@ -997,7 +1144,7 @@ namespace CrashReport
 
 		std::cout << stream.str();
 
-		std::ofstream outFile(filePath);
+		std::ofstream outFile(m_stackPath);
 		if (!outFile.is_open())
 			return;
 
@@ -1006,23 +1153,40 @@ namespace CrashReport
 	}
 	std::string ExceptionHandler::getExeName() const
 	{
-		char path[MAX_PATH];
+		// Explicitly the ...A variant: the Win32 string width has nothing to do
+		// with the Qt version, and the previous #if branch wrote through a
+		// dangling pointer into an undersized buffer, then read `path`
+		// uninitialised — producing dumps literally named ".dmp".
+		char path[MAX_PATH] = {};
+		const DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+		if (n == 0 || n >= MAX_PATH)
+			return "unknown";
 
-		// check QT5 or QT6
-#if defined(QT_VERSION) && QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-		// For Windows
-		LPWSTR wPath = const_cast<LPWSTR>(std::wstring(m_crashExportPath.begin(), m_crashExportPath.end()).c_str());
-		GetModuleFileName(NULL, wPath, MAX_PATH);
-#else
-		GetModuleFileName(NULL, path, MAX_PATH);
-#endif
-
-		std::string executableName = path;
-		size_t lastSlashPos = executableName.find_last_of("\\");
+		std::string executableName(path, n);
+		size_t lastSlashPos = executableName.find_last_of("\\/");
 		if (lastSlashPos != std::string::npos) {
 			executableName = executableName.substr(lastSlashPos + 1);
 		}
 		return executableName;
+	}
+
+	void ExceptionHandler::buildCrashPaths()
+	{
+		// Runs in setup(), while the heap is still healthy. After this the
+		// crash path only reads these buffers.
+		const std::string exeName = getExeName();
+
+		// Truncation means we cannot form a valid path; leave the buffers empty
+		// so the handler skips the write rather than writing somewhere wrong.
+		if (m_crashExportPath.size() + exeName.size() + sizeof("\\_stack.txt") > MAX_PATH)
+			return;
+
+		strncpy_s(m_exportDir, m_crashExportPath.c_str(), _TRUNCATE);
+
+		const std::string dump  = m_crashExportPath + "\\" + exeName + ".dmp";
+		const std::string stack = m_crashExportPath + "\\" + exeName + "_stack.txt";
+		strncpy_s(m_dumpPath,  dump.c_str(),  _TRUNCATE);
+		strncpy_s(m_stackPath, stack.c_str(), _TRUNCATE);
 	}
 
 	LONG WINAPI ExceptionHandlerCallback(EXCEPTION_POINTERS* pExceptionPointers)

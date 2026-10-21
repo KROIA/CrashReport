@@ -2,6 +2,8 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <cstring>
+#include <cstdlib>
 #include <windows.h>
 #include <heapapi.h>
 #include "CrashReport.h"
@@ -13,7 +15,7 @@
 __declspec(noinline) void exceptionCallback();
 __declspec(noinline) void testNullPointer();
 __declspec(noinline) void testDivideByZero();
-__declspec(noinline) void recursiveStackOverflow(int depth = 0);
+__declspec(noinline) int recursiveStackOverflow(int depth = 0);
 __declspec(noinline) void testStackOverflow();
 __declspec(noinline) void testUnhandledException();
 __declspec(noinline) void testAbort();
@@ -22,6 +24,7 @@ __declspec(noinline) void testInvalidParameter();
 __declspec(noinline) void testAccessViolation();
 __declspec(noinline) void testDoubleDelete();
 __declspec(noinline) void testBufferOverrun();
+__declspec(noinline) void testHeapCorruption();
 __declspec(noinline) void threadCrashFunc();
 __declspec(noinline) void testMultiThreadCrash();
 __declspec(noinline) void nestedLevel3();
@@ -77,6 +80,8 @@ int main(int argc, char* argv[])
 		testDoubleDelete();
 	else if (testName == "bufferoverrun")
 		testBufferOverrun();
+	else if (testName == "heapcorruption")
+		testHeapCorruption();
 	else if (testName == "multithread")
 		testMultiThreadCrash();
 	else if (testName == "nested")
@@ -124,13 +129,19 @@ __declspec(noinline) void testDivideByZero()
 	(void)result;
 }
 
-__declspec(noinline) void recursiveStackOverflow(int depth)
+// Returns a value, and the recursive call is NOT in tail position — both are
+// required. In Release, MSVC turns a tail-recursive void function into a plain
+// loop that reuses the frame, so the stack never grows and the test spins at
+// 100% CPU forever instead of overflowing. Consuming the result after the call
+// forces a real frame per level.
+__declspec(noinline) int recursiveStackOverflow(int depth)
 {
 	// Keep minimal: large local buffer to consume stack quickly,
 	// no iostream calls (they consume stack heavily).
 	volatile char buffer[8192];
 	buffer[0] = static_cast<char>(depth);
-	recursiveStackOverflow(depth + 1);
+	const int deeper = recursiveStackOverflow(depth + 1);
+	return deeper + buffer[0];
 }
 
 __declspec(noinline) void testStackOverflow()
@@ -223,9 +234,73 @@ __declspec(noinline) void testBufferOverrun()
 {
 	STACK_WATCHER_FUNC;
 	std::cout << "Testing buffer overrun...\n";
-	int arr[10];
-	volatile int index = 1000000;
-	arr[index] = 42;  // CRASH: Likely ACCESS_VIOLATION
+	std::cout.flush();
+
+	// Deliberately NOT a stack buffer overrun. On x64 MSVC a stack overrun has
+	// no catchable form: a small one writes into the caller's frame and is
+	// silent (the old arr[1000000] version never crashed once), a cookie smash
+	// raises STATUS_STACK_BUFFER_OVERRUN via __fastfail, which bypasses every
+	// handler by design (verified: 0xC0000409, no artifacts), and a huge one is
+	// just the `stackoverflow` scenario.
+	//
+	// Instead, overrun off the end of a single committed page. VirtualAlloc
+	// reserves on a 64KB granularity, so the page that follows is unreserved:
+	// the write one byte past the end faults deterministically, with a fault
+	// address immediately adjacent to a live allocation.
+	char* page = static_cast<char*>(VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	if (!page)
+	{
+		std::cout << "VirtualAlloc failed; cannot run the overrun test\n";
+		return;
+	}
+
+	volatile char* p = page;
+	for (size_t i = 0; i <= 4096; ++i)
+		p[i] = static_cast<char>(0xCC);   // CRASH: ACCESS_VIOLATION at page+4096
+}
+
+// Real heap corruption, not a simulated one.
+//
+// The `doubledelete` test above deliberately fakes STATUS_HEAP_CORRUPTION with
+// RaiseException, so it never exercises the hard case: an allocator that is
+// *actually* broken when the handler runs. This test does the real thing —
+// overrun a heap block, smash the next block's header, then free — so
+// RtlFreeHeap trips on the damaged header and raises 0xC0000374 for real.
+//
+// Repro from .claude/REPRO_heap_corruption_and_qt6_getExeName.md (Finding 1).
+// Must produce both a .dmp and a _stack.txt: any allocation inside the handler
+// re-enters the corrupt allocator and RtlReportFatalFailure kills the process
+// mid-handler, losing the artifacts.
+//
+// Release / x64 / /MD only. The debug CRT (/MDd) traps earlier and differently.
+__declspec(noinline) void testHeapCorruption()
+{
+	STACK_WATCHER_FUNC;
+	std::cout << "Testing real heap corruption (buffer overrun then free)...\n";
+	std::cout.flush();
+
+	// A single malloc(64)/overrun pair only trips the heap about half the time:
+	// small blocks come from the Low Fragmentation Heap, whose bucket layout
+	// decides whether the overrun lands on a block header the allocator
+	// actually validates. Allocate a run of blocks and overrun each into its
+	// neighbour, then free them, so at least one free() hits damaged metadata.
+	const int kBlocks = 32;
+	char* blocks[kBlocks];
+
+	for (int i = 0; i < kBlocks; ++i)
+		blocks[i] = static_cast<char*>(malloc(64));
+
+	// Overrun by just enough to smash the *adjacent* block header. Overrunning
+	// far (e.g. 256 bytes) destroys so much of the arena that the handler's own
+	// MiniDumpWriteDump faults, or the heap fastfails with 0xC0000409 — which
+	// is uncatchable by design. We want detectable corruption, not rubble.
+	for (int i = 0; i < kBlocks; ++i)
+		memset(blocks[i], 0xAB, 80);    // 16 bytes past the end of each block
+
+	for (int i = 0; i < kBlocks; ++i)
+		free(blocks[i]);                // RtlFreeHeap sees the bad header
+
+	std::cout << "Heap corruption did not trigger a crash\n";
 }
 
 __declspec(noinline) void threadCrashFunc()
@@ -298,6 +373,7 @@ void printUsage()
 	std::cout << "  accessviolation- Access violation (bad pointer)\n";
 	std::cout << "  doubledelete   - Double delete\n";
 	std::cout << "  bufferoverrun  - Buffer overrun\n";
+	std::cout << "  heapcorruption - Real heap corruption (Release/x64 only)\n";
 	std::cout << "  multithread    - Crash in multiple threads\n";
 	std::cout << "  nested         - Crash in nested call stack\n";
 	std::cout << "\nExample:\n";

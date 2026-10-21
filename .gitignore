@@ -35,9 +35,17 @@
 
 
 # Paths
+.claude
+CLAUDE.md
+crashFiles
 bin
 build
 out
 include
 lib
 installation
+
+# Crash dumps: contain process memory, never commit.
+crashFiles/
+test_crashFiles/
+crashFiles_test/
