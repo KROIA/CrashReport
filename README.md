@@ -1,11 +1,11 @@
 # CrashReport
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](#)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)](https://www.microsoft.com/windows)
 [![C++](https://img.shields.io/badge/C%2B%2B-14-blue.svg)](https://isocpp.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](#license)
 
-**Current version: 1.0.0** — every crash report includes the library version
+**Current version: 1.1.0** — every crash report includes the library version
 and (optionally) your application's name and version.
 
 A small, drop-in **crash-reporting library for Windows C++ applications**.

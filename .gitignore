@@ -35,6 +35,9 @@
 
 
 # Paths
+.claude
+CLAUDE.md
+crashFiles
 bin
 build
 out
@@ -49,3 +52,9 @@ CLAUDE.md
 .tracker/
 .claude/settings.local.json
 .claude/agent-memory-local/
+
+
+# Crash dumps: contain process memory, never commit.
+crashFiles/
+test_crashFiles/
+crashFiles_test/

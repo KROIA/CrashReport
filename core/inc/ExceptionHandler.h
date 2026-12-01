@@ -36,10 +36,28 @@ namespace CrashReport
 
 		void generateCrashDump(EXCEPTION_POINTERS* pExceptionPointers);
 		void saveStackTrace(EXCEPTION_POINTERS* pExceptionPointers = nullptr);
+		// Allocation-free minimal report: exception code, faulting address and a
+		// raw return-address list. Written before the rich report is attempted so
+		// that something survives if the heap is too broken for DbgHelp or STL.
+		void saveMinimalStackTrace(EXCEPTION_POINTERS* pExceptionPointers);
+		// Rich report body. Split out so saveStackTrace can wrap it in SEH — the
+		// body uses STL and DbgHelp, both of which allocate.
+		void saveStackTraceRich(EXCEPTION_POINTERS* pExceptionPointers);
 		std::string getExeName() const;
+		// Fills m_exportDir / m_dumpPath / m_stackPath. Called from setup(),
+		// while the process is still healthy.
+		void buildCrashPaths();
 		static bool tryAcquireCrashLock();
 
 		std::string m_crashExportPath;
+
+		// Crash-path buffers. Built once in setup() so that the handler never
+		// has to touch the allocator — the heap may already be corrupt by the
+		// time it runs, and a single free() in there is fatal (0xC0000374
+		// re-detected by RtlFreeHeap -> RtlReportFatalFailure).
+		char m_exportDir[MAX_PATH] = {};
+		char m_dumpPath[MAX_PATH] = {};
+		char m_stackPath[MAX_PATH] = {};
 		std::string m_appName;
 		std::string m_appVersion;
 		ExceptionCallback m_exeptionCallback = nullptr;

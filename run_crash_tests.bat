@@ -50,7 +50,7 @@ REM Create log header.
 >> "%LOG_FILE%" echo =========================================
 >> "%LOG_FILE%" echo.
 
-set "TESTS=null divide stackoverflow exception abort purevirtual invalidparam accessviolation doubledelete bufferoverrun multithread nested"
+set "TESTS=null divide stackoverflow exception abort purevirtual invalidparam accessviolation doubledelete bufferoverrun heapcorruption multithread nested"
 
 set /a PASSED=0
 set /a PARTIAL=0
