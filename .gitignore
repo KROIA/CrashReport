@@ -41,3 +41,11 @@ out
 include
 lib
 installation
+
+# Claude Code
+.claude
+CLAUDE.md
+.mcp.json
+.tracker/
+.claude/settings.local.json
+.claude/agent-memory-local/
