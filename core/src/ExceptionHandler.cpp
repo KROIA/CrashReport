@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <new>
 #include <malloc.h>   // for _resetstkoflw
+#include <windows.h>
 #include <DbgHelp.h>
 #include <heapapi.h>  // for HeapSetInformation
 #include <psapi.h>    // for GetProcessMemoryInfo

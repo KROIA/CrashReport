@@ -1,4 +1,5 @@
 #include "StackWatcher.h"
+#include <windows.h>
 #include <sstream>
 #include <thread>
 #include <chrono>

@@ -2,9 +2,9 @@
 #include "CrashReport_base.h"
 #include <iostream>
 #include <string>
-#include <windows.h>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace CrashReport
 {
@@ -74,7 +74,7 @@ namespace CrashReport
         };
 
         // Key is the Thread ID
-        static std::unordered_map<DWORD , StackContainer> s_stack; // list to hold the current living stack instances.
+        static std::unordered_map<unsigned long , StackContainer> s_stack; // list to hold the current living stack instances.
         static std::mutex s_mutex;
         static const size_t s_defaultStackSize = 1000;
     };
