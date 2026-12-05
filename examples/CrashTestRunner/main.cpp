@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <windows.h>
 #include <heapapi.h>
+#include <crtdbg.h>
 #include "CrashReport.h"
 
 // Dedicated test runner for crash scenarios
@@ -33,12 +34,23 @@ __declspec(noinline) void nestedLevel1();
 __declspec(noinline) void testNestedCallCrash();
 __declspec(noinline) void testReport();
 __declspec(noinline) void testExitCode();
+__declspec(noinline) void loaderChurnNullWorker();
+__declspec(noinline) void loaderChurnAbortWorker();
+__declspec(noinline) void testLoaderChurn(bool useAbort);
 void printUsage();
 
 
 
 int main(int argc, char* argv[])
 {
+	// No modal dialogs (Debug CRT abort/assert, WER): they block unattended runs.
+	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+	_CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
+	_CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
+	_CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
+	_CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+	SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+
 	STACK_WATCHER_FUNC;
 
 	// Setup crash reporting
@@ -94,6 +106,10 @@ int main(int argc, char* argv[])
 		testReport();
 	else if (testName == "exitcode")
 		testExitCode();
+	else if (testName == "loaderchurn")
+		testLoaderChurn(false);
+	else if (testName == "loaderchurnabort")
+		testLoaderChurn(true);
 	else
 	{
 		std::cout << "Unknown test: " << testName << "\n";
@@ -347,6 +363,44 @@ __declspec(noinline) void testMultiThreadCrash()
 	t1.join();
 	t2.join();
 	t3.join();
+}
+
+// Loader-lock stress (GitHub #7/#8): threads load/unload DLLs while a worker crashes.
+__declspec(noinline) void loaderChurnNullWorker()
+{
+	STACK_WATCHER_FUNC;
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	int* ptr = nullptr;
+	*ptr = 42;  // CRASH in worker while others churn the loader lock
+}
+
+__declspec(noinline) void loaderChurnAbortWorker()
+{
+	STACK_WATCHER_FUNC;
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	abort();
+}
+
+__declspec(noinline) void testLoaderChurn(bool useAbort)
+{
+	STACK_WATCHER_FUNC;
+	std::cout << "Testing crash under LoadLibrary/FreeLibrary churn...\n";
+	static const wchar_t* const kDlls[] = { L"winmm.dll", L"version.dll", L"wtsapi32.dll", L"crypt32.dll" };
+	for (int i = 0; i < 2; ++i)
+	{
+		const wchar_t* dll = kDlls[i * 2];
+		const wchar_t* dll2 = kDlls[i * 2 + 1];
+		std::thread([dll, dll2]()
+		{
+			for (;;)  // process dies via the crash; no stop flag needed
+			{
+				if (HMODULE h = LoadLibraryW(dll))  FreeLibrary(h);
+				if (HMODULE h = LoadLibraryW(dll2)) FreeLibrary(h);
+			}
+		}).detach();
+	}
+	std::thread worker(useAbort ? loaderChurnAbortWorker : loaderChurnNullWorker);
+	worker.join();
 }
 
 __declspec(noinline) void nestedLevel3()

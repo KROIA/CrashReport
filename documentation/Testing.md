@@ -62,6 +62,10 @@ accessviolation doubledelete bufferoverrun multithread nested
 
 Run with no arguments to see usage and the test list.
 
+Stress test (not part of `run_crash_tests.bat`): `run_loader_churn_stress.bat [count=50] [build\Debug]`
+runs `loaderchurn` and `loaderchurnabort` N times each with a 60 s timeout and checks
+that `_stack.txt` has symbolized frames and the `.dmp` is non-empty.
+
 ## Outputs
 
 | Location | What |

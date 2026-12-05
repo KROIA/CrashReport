@@ -70,6 +70,9 @@ namespace CrashReport
 		exitCrashedProcess();
 	}
 
+	// Exe path for the dump-helper relaunch, captured in setup().
+	static wchar_t s_exePathW[MAX_PATH] = {};
+
 	// Text passed to ExceptionHandler::report(); empty for real crashes.
 	static char s_reportReason[512] = {};
 
@@ -662,6 +665,7 @@ namespace CrashReport
 		// Preload dbgcore.dll (MiniDumpWriteDump's backend) now, so the crash
 		// path never has to LoadLibrary while another thread may hold the loader lock.
 		LoadLibraryW(L"dbgcore.dll");
+		GetModuleFileNameW(NULL, s_exePathW, MAX_PATH); // for the dump helper relaunch
 
 		ULONG stackGuarantee = 256 * 1024;
 		SetThreadStackGuarantee(&stackGuarantee);
@@ -981,6 +985,111 @@ namespace CrashReport
 		onTerminate();
 	}
 
+	// ---- Dump helper -------------------------------------------------------
+	// MiniDumpWriteDump in the crashed process can deadlock on the loader lock
+	// (it suspends the other threads, one of which may hold it). So the dump is
+	// written by a relaunched copy of the app's own exe, which attaches to the
+	// crashed process: "<exe> --crashreport-dump-helper <pid> <tid> <waiterTid> <excPtrsHex> "<dump>"".
+	// The static initializer below runs before the app's own globals and main().
+	static const wchar_t kHelperArg[] = L"--crashreport-dump-helper";
+	static const size_t kHelperArgLen = (sizeof(kHelperArg) / sizeof(wchar_t)) - 1;
+	static const DWORD kHelperTimeoutMs = 60000;
+
+	// Runs in the helper process; returns its exit code.
+	static int runDumpHelper(DWORD pid, DWORD tid, DWORD waiterTid, ULONGLONG excPtrs, const wchar_t* dumpPath)
+	{
+		SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+		HANDLE hTarget = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_OPERATION | PROCESS_DUP_HANDLE, FALSE, pid);
+		if (!hTarget)
+			return 2;
+
+		// Freeze the target so its module list cannot change while writing.
+		// The thread waiting for us stays running so its timeout can still fire.
+		HANDLE threads[1024];
+		int nThreads = 0;
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+		if (snap != INVALID_HANDLE_VALUE)
+		{
+			THREADENTRY32 te = { sizeof(te) };
+			for (BOOL ok = Thread32First(snap, &te); ok && nThreads < 1024; ok = Thread32Next(snap, &te))
+			{
+				if (te.th32OwnerProcessID != pid || te.th32ThreadID == waiterTid)
+					continue;
+				HANDLE h = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+				if (!h)
+					continue;
+				if (SuspendThread(h) == (DWORD)-1)
+					CloseHandle(h);
+				else
+					threads[nThreads++] = h;
+			}
+			CloseHandle(snap);
+		}
+
+		MINIDUMP_EXCEPTION_INFORMATION mei;
+		mei.ThreadId = tid;
+		mei.ExceptionPointers = reinterpret_cast<EXCEPTION_POINTERS*>(static_cast<uintptr_t>(excPtrs));
+		mei.ClientPointers = TRUE;
+
+		int result = 3;
+		for (int attempt = 0; attempt < 3 && result != 0; ++attempt)
+		{
+			HANDLE hFile = CreateFileW(dumpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+			if (hFile == INVALID_HANDLE_VALUE)
+				continue;
+			if (MiniDumpWriteDump(hTarget, pid, hFile, MiniDumpNormal, excPtrs ? &mei : NULL, NULL, NULL))
+				result = 0;
+			CloseHandle(hFile);
+		}
+
+		for (int i = 0; i < nThreads; ++i)
+		{
+			ResumeThread(threads[i]);
+			CloseHandle(threads[i]);
+		}
+		CloseHandle(hTarget);
+		return result;
+	}
+
+	// init_seg applies to objects defined AFTER the pragma, so only the helper
+	// initializer below (and anything later in this file) uses the early "lib" segment.
+#pragma warning(suppress: 4073)
+#pragma init_seg(lib)
+	static const bool s_helperModeCheck = []() {
+		// Only the first argument after the exe path counts, so an app argument
+		// that merely contains the text cannot trigger helper mode.
+		const wchar_t* p = GetCommandLineW();
+		if (*p == L'"') { for (++p; *p && *p != L'"'; ++p) {} if (*p) ++p; }
+		else { while (*p && *p != L' ') ++p; }
+		while (*p == L' ') ++p;
+		if (wcsncmp(p, kHelperArg, kHelperArgLen) == 0 && p[kHelperArgLen] == L' ')
+		{
+			unsigned long pid = 0, tid = 0, waiter = 0;
+			unsigned long long addr = 0;
+			wchar_t path[MAX_PATH] = {};
+			p += kHelperArgLen;
+			if (swscanf_s(p, L" %lu %lu %lu %llx \"%259[^\"]\"", &pid, &tid, &waiter, &addr, path, (unsigned)MAX_PATH) == 5)
+				ExitProcess(static_cast<UINT>(runDumpHelper(pid, tid, waiter, addr, path)));
+			ExitProcess(1);
+		}
+		return false;
+	}();
+
+	// Old in-process dump; fallback when the helper cannot be launched.
+	static void dumpInProcess(const char* dumpPath, EXCEPTION_POINTERS* pExceptionPointers)
+	{
+		HANDLE hDumpFile = CreateFileA(dumpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (hDumpFile == INVALID_HANDLE_VALUE)
+			return;
+		MINIDUMP_EXCEPTION_INFORMATION minidumpInfo;
+		minidumpInfo.ThreadId = s_crashThreadId;
+		minidumpInfo.ExceptionPointers = pExceptionPointers;
+		minidumpInfo.ClientPointers = FALSE;
+		MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hDumpFile, MiniDumpNormal,
+			pExceptionPointers ? &minidumpInfo : NULL, NULL, NULL);
+		CloseHandle(hDumpFile);
+	}
+
 	void ExceptionHandler::generateCrashDump(EXCEPTION_POINTERS* pExceptionPointers)
 	{
 		// Allocation-free from here on. This runs with a possibly-corrupt heap
@@ -993,20 +1102,29 @@ namespace CrashReport
 
 		CreateDirectoryA(m_exportDir, NULL);
 
-		HANDLE hDumpFile = CreateFileA(m_dumpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-
-		if (hDumpFile != INVALID_HANDLE_VALUE) {
-			MINIDUMP_EXCEPTION_INFORMATION minidumpInfo;
-			minidumpInfo.ThreadId = s_crashThreadId;
-			minidumpInfo.ExceptionPointers = (EXCEPTION_POINTERS*)pExceptionPointers;
-			minidumpInfo.ClientPointers = FALSE;
-
-			// Write the dump (always after the text report, see onTerminate)
-			MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hDumpFile, MiniDumpNormal,
-				pExceptionPointers ? &minidumpInfo : NULL, NULL, NULL);
-
-			CloseHandle(hDumpFile);
+		// Preferred: let a relaunched copy of this exe write the dump (see above).
+		if (s_exePathW[0] != L'\0')
+		{
+			wchar_t dumpW[MAX_PATH];
+			wchar_t cmd[2 * MAX_PATH + 128];
+			if (MultiByteToWideChar(CP_ACP, 0, m_dumpPath, -1, dumpW, MAX_PATH) &&
+				swprintf_s(cmd, L"\"%s\" %s %lu %lu %lu %llx \"%s\"", s_exePathW, kHelperArg,
+					GetCurrentProcessId(), s_crashThreadId, GetCurrentThreadId(),
+					static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pExceptionPointers)), dumpW) > 0)
+			{
+				STARTUPINFOW si = { sizeof(si) };
+				PROCESS_INFORMATION pi = {};
+				if (CreateProcessW(s_exePathW, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+				{
+					CloseHandle(pi.hThread);
+					if (WaitForSingleObject(pi.hProcess, kHelperTimeoutMs) != WAIT_OBJECT_0)
+						TerminateProcess(pi.hProcess, 1);
+					CloseHandle(pi.hProcess);
+					return;
+				}
+			}
 		}
+		dumpInProcess(m_dumpPath, pExceptionPointers);
 	}
 	// Minimal, allocation-free crash report.
 	//

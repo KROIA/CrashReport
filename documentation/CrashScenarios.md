@@ -170,6 +170,14 @@ void testNestedCallCrash() { nestedLevel1(); }
 Demonstrates that StackWatcher captures the full call chain even when the
 DbgHelp trace truncates or fails to symbolicate intermediate frames.
 
+### loaderchurn / loaderchurnabort — Crash while another thread churns the loader lock
+
+Two threads loop `LoadLibraryW`/`FreeLibrary` (winmm, version, wtsapi32,
+crypt32) while a worker crashes after ~200 ms (`loaderchurn`: null write,
+`loaderchurnabort`: `abort()`). Verifies the report is written before the
+dump (no hang on the loader lock) and that stacks are still symbolized
+(GitHub #7, #8). Slow/looping; driven by `run_loader_churn_stress.bat`.
+
 ## Limitations
 
 The following crash mechanisms are **not** caught — by Windows design:

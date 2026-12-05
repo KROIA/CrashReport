@@ -253,6 +253,17 @@ suspends all threads and can hang if one of them holds the loader lock.
 the full report may fail-fast on the damaged heap.) `dbgcore.dll` is
 preloaded in `setup()` so the crash path does not call `LoadLibrary`.
 
+The dump itself is written by a **relaunched copy of the application's own
+exe**, not by the crashed process (which could deadlock on the loader lock).
+The crashed process starts `<exe> --crashreport-dump-helper <pid> <tid>
+<waiterTid> <exceptionPointersHex> "<dumpPath>"` (no window), waits up to 60 s (the waiting thread, `waiterTid`, is the one thread the helper does not suspend), and then
+exits as usual. The helper suspends the crashed process, writes the dump
+(3 attempts) and exits before `main()`: the library detects the argument in an early static
+initializer (`#pragma init_seg(lib)`), which runs before the application's own
+globals. The helper therefore runs only CRT startup and the DLL initialization
+of the app's dependencies, never the app's globals or `main()`. If the helper cannot
+be started, the dump is written in-process as a fallback.
+
 ## Behavior matrix
 
 | Crash type | Caught by | Dump | Stack trace |
