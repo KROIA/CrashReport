@@ -20,6 +20,9 @@ namespace CrashReport
 		typedef void (*ExceptionCallback)(void);
 
 		static void setup(const std::string& crashExportPath);
+		// The callback runs after the report and dump; the process is then ended
+		// with TerminateProcess, so the callback must flush/close its own files
+		// (stdout/stderr are flushed again after it returns).
 		static void setExceptionCallback(ExceptionCallback callback);
 
 		// Optional: attach application/caller-library metadata to every crash
@@ -29,6 +32,26 @@ namespace CrashReport
 									   const std::string& version);
 
 		static void terminate();
+
+		// Exit code of the process after a crash report (default 1). The process
+		// is ended with TerminateProcess, so no static destructors / atexit run.
+		static void setExitCode(int code);
+		static int getExitCode();
+
+		// Opt-in (default off): name the files <exe>_<yyyyMMdd-HHmmss>_<pid>_stack.txt
+		// and .dmp so a second crash does not overwrite the first. Default names
+		// are <exe>_stack.txt and <exe>.dmp.
+		static void setTimestampedReportNames(bool enable);
+		// Default names before a crash; with timestamped names enabled the
+		// timestamped paths are only valid after a crash has been reported.
+		static const char* getLastReportPath();
+		static const char* getLastDumpPath();
+
+		// Write a full crash report (reason as exception text, StackWatcher
+		// section, dump) from the current context, then end the process with the
+		// exit code. For fatal conditions that bypass the handlers, e.g. call it
+		// from a Qt message handler on QtFatalMsg. Does not return.
+		[[noreturn]] static void report(const std::string& reason);
 	private:
 		static void onException(_EXCEPTION_POINTERS* pExceptionPointers);
 		static void onTerminate();
@@ -38,7 +61,12 @@ namespace CrashReport
 		static void onNewFailure();
 
 		void generateCrashDump(_EXCEPTION_POINTERS* pExceptionPointers);
-		void saveStackTrace(_EXCEPTION_POINTERS* pExceptionPointers = nullptr);
+		// dumpBeforeRichReport: write the dump right after the minimal report
+		// (heap corruption, where the rich report may fail-fast the process).
+		void saveStackTrace(_EXCEPTION_POINTERS* pExceptionPointers = nullptr, bool dumpBeforeRichReport = false);
+		void invokeCallback();
+		// Switches m_dumpPath / m_stackPath to the timestamped names.
+		void applyTimestampedPaths();
 		// Allocation-free minimal report: exception code, faulting address and a
 		// raw return-address list. Written before the rich report is attempted so
 		// that something survives if the heap is too broken for DbgHelp or STL.
@@ -62,11 +90,15 @@ namespace CrashReport
 		char m_exportDir[kPathSize] = {};
 		char m_dumpPath[kPathSize] = {};
 		char m_stackPath[kPathSize] = {};
+		char m_exeName[kPathSize] = {};
 		std::string m_appName;
 		std::string m_appVersion;
 		ExceptionCallback m_exeptionCallback = nullptr;
 		static volatile long s_crashFlag;
-		static volatile long s_insideCrashHandler;
+		// Id of the thread that owns the crash (0 = none); see tryAcquireCrashLock.
+		static volatile long s_crashOwnerTid;
+		static int s_exitCode;
+		static bool s_timestampedNames;
 		static _EXCEPTION_POINTERS* s_lastExceptionPointers;
 	};
 }

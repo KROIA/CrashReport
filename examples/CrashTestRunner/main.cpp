@@ -9,7 +9,7 @@
 #include "CrashReport.h"
 
 // Dedicated test runner for crash scenarios
-// Usage: CrashTestRunner.exe <test_name>
+// Usage: CrashTestRunner.exe <test_name> [timestamped]
 // Each test will intentionally crash to verify the crash handler works
 
 __declspec(noinline) void exceptionCallback();
@@ -31,6 +31,8 @@ __declspec(noinline) void nestedLevel3();
 __declspec(noinline) void nestedLevel2();
 __declspec(noinline) void nestedLevel1();
 __declspec(noinline) void testNestedCallCrash();
+__declspec(noinline) void testReport();
+__declspec(noinline) void testExitCode();
 void printUsage();
 
 
@@ -55,6 +57,8 @@ int main(int argc, char* argv[])
 	}
 
 	std::string testName = argv[1];
+	if (argc > 2 && std::string(argv[2]) == "timestamped")
+		CrashReport::ExceptionHandler::setTimestampedReportNames(true);
 	std::cout << "\n========================================\n";
 	std::cout << "Running crash test: " << testName << "\n";
 	std::cout << "========================================\n\n";
@@ -86,6 +90,10 @@ int main(int argc, char* argv[])
 		testMultiThreadCrash();
 	else if (testName == "nested")
 		testNestedCallCrash();
+	else if (testName == "report")
+		testReport();
+	else if (testName == "exitcode")
+		testExitCode();
 	else
 	{
 		std::cout << "Unknown test: " << testName << "\n";
@@ -103,6 +111,19 @@ int main(int argc, char* argv[])
 
 
 
+
+__declspec(noinline) void testReport()
+{
+	STACK_WATCHER_FUNC;
+	CrashReport::ExceptionHandler::report("fatal message x");  // does not return
+}
+
+__declspec(noinline) void testExitCode()
+{
+	STACK_WATCHER_FUNC;
+	CrashReport::ExceptionHandler::setExitCode(42);  // expect process exit code 42
+	testNullPointer();
+}
 
 void exceptionCallback()
 {
@@ -376,6 +397,8 @@ void printUsage()
 	std::cout << "  heapcorruption - Real heap corruption (Release/x64 only)\n";
 	std::cout << "  multithread    - Crash in multiple threads\n";
 	std::cout << "  nested         - Crash in nested call stack\n";
+	std::cout << "  report         - ExceptionHandler::report(\"fatal message x\")\n";
+	std::cout << "  exitcode       - setExitCode(42), then null dereference\n";
 	std::cout << "\nExample:\n";
 	std::cout << "  CrashTestRunner.exe null\n\n";
 }

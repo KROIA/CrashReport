@@ -171,9 +171,16 @@ Code-specific extras are decoded:
 
 ### C++ Exception
 
-Present only when `std::current_exception()` was non-null at the start of
-`onTerminate`. Reports either the exception's `what()` text (if it derives
-from `std::exception`) or simply that an unknown exception was active.
+Present when `std::current_exception()` was non-null at the start of
+`onTerminate`, or when an uncaught MSVC C++ exception (`0xE06D7363`) reached
+the unhandled exception filter. In the latter case the `ThrowInfo` of the
+exception record is decoded: the thrown type name is printed and, if the type
+derives from `std::exception`, its `what()`.
+
+### Exception Text
+
+`ExceptionHandler::report(reason)` adds an `Exception Text:` line to the
+Exception Information section containing `reason`.
 
 ### CPU Registers
 

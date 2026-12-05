@@ -48,6 +48,9 @@ Function-pointer signature for the crash callback registered with
 | `ExceptionHandler::setup(dir)` | Install all handlers, set output directory. Call once at start of `main()`. |
 | `ExceptionHandler::setApplicationInfo(name, version)` | Tag every crash report with your application's name and version. |
 | `ExceptionHandler::setExceptionCallback(cb)` | Register a function that runs just before the crash report is written. |
+| `ExceptionHandler::setExitCode(code)` / `getExitCode()` | Process exit code after a crash report (default 1); no static destructors run. |
+| `ExceptionHandler::setTimestampedReportNames(on)` | Name report/dump `<exe>_<yyyyMMdd-HHmmss>_<pid>_...` instead of overwriting. `getLastReportPath()` / `getLastDumpPath()` return the paths. |
+| `ExceptionHandler::report(reason)` | Write a full report with `reason` as exception text and end the process (e.g. from a Qt `QtFatalMsg` handler). |
 | `ExceptionHandler::terminate()` | Manually trigger the crash-report path (rare; useful for fatal-error paths). |
 | `StackWatcher::printStack()` | Print the live StackWatcher state to `stdout` (debugging aid). |
 | `StackWatcher::toString()` | Return the live StackWatcher state as a `std::string`. |

@@ -167,9 +167,9 @@ static void terminate();
 ```
 
 Manually invokes the crash-report path. Equivalent to what happens when
-`std::terminate` is called: a minidump is generated from the current
-context, the callback runs, the stack trace file is written, and the process
-exits with code `1`.
+`std::terminate` is called: the stack trace file is written, then the
+minidump, the callback runs, and the process exits with the configured
+[exit code](#setexitcode--getexitcode) (default `1`).
 
 **Notes**
 
@@ -185,6 +185,54 @@ if (criticalInvariantBroken()) {
 }
 ```
 
+### setExitCode / getExitCode
+
+```cpp
+static void setExitCode(int code);
+static int  getExitCode();
+```
+
+Exit code of the process after a crash report (default `1`). Every crash
+path ends with `TerminateProcess`, so no static destructors or `atexit`
+handlers run after the report is written. Plain static `int`: set it once
+at startup.
+
+### setTimestampedReportNames / getLastReportPath / getLastDumpPath
+
+```cpp
+static void setTimestampedReportNames(bool enable);
+static const char* getLastReportPath();
+static const char* getLastDumpPath();
+```
+
+Opt-in, default off. When on, files are named
+`<exe>_<yyyyMMdd-HHmmss>_<pid>_stack.txt` and `<exe>_<yyyyMMdd-HHmmss>_<pid>.dmp`
+so a second crash does not overwrite the first. The name is decided once per
+crash, so both files share the timestamp. The getters return the default names before a crash; with timestamping on, the timestamped names are only valid after a crash was reported (the paths the
+crash wrote); empty if
+`setup()` could not form a valid path.
+
+### report
+
+```cpp
+[[noreturn]] static void report(const std::string& reason);
+```
+
+Writes a full report from the current context with `reason` as the
+*Exception Text* (including the StackWatcher section and the dump), runs
+the callback and ends the process with the exit code. For fatal conditions
+that bypass every handler, e.g. `qFatal` (which ends in `TerminateProcess`):
+
+```cpp
+qInstallMessageHandler([](QtMsgType t, const QMessageLogContext&, const QString& m) {
+    if (t == QtFatalMsg)
+        CrashReport::ExceptionHandler::report(m.toStdString());
+});
+```
+
+The library itself has no Qt dependency. The exception code in such a
+report is `0xE0000001` (internal context-capture exception).
+
 ## Output files
 
 When a crash occurs the following files are written to the directory passed
@@ -196,6 +244,14 @@ to `setup()`:
 | `<exe-name>_stack.txt` | Human-readable report — see [Crash Report Format](CrashReportFormat.md). |
 
 `<exe-name>` is the running executable's filename including `.exe`.
+See [setTimestampedReportNames](#settimestampedreportnames--getlastreportpath--getlastdumppath)
+for unique per-crash names.
+
+The text report is always written **before** the dump: `MiniDumpWriteDump`
+suspends all threads and can hang if one of them holds the loader lock.
+(For heap corruption the order is minimal report, dump, full report, because
+the full report may fail-fast on the damaged heap.) `dbgcore.dll` is
+preloaded in `setup()` so the crash path does not call `LoadLibrary`.
 
 ## Behavior matrix
 
@@ -222,7 +278,7 @@ platform limitations.
 - `setup()` is **not** thread-safe. Call it once before spawning threads.
 - All registered handlers serialise crash handling through an internal
   atomic flag. Threads that crash while another crash is already being
-  processed are blocked indefinitely (the process is about to exit).
+  processed wait (up to 120 s as a safety net) while the winner reports and ends the process.
 
 ## Limitations
 

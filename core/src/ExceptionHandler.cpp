@@ -26,8 +26,10 @@ namespace CrashReport
 	static LONG WINAPI ExceptionHandlerCallback(EXCEPTION_POINTERS* pExceptionPointers);
 	static int s_abortSignal = 0;
 	volatile long ExceptionHandler::s_crashFlag = 0;
-	volatile long ExceptionHandler::s_insideCrashHandler = 0;
+	volatile long ExceptionHandler::s_crashOwnerTid = 0;
 	EXCEPTION_POINTERS* ExceptionHandler::s_lastExceptionPointers = nullptr;
+	int ExceptionHandler::s_exitCode = 1;
+	bool ExceptionHandler::s_timestampedNames = false;
 
 	// Custom exception code for signal-based crashes (so SEH filter can catch them)
 	#define CRASH_REPORT_SIGNAL_EXCEPTION 0xE0000001
@@ -35,16 +37,41 @@ namespace CrashReport
 	// Helper that raises a benign SEH exception so the SEH path captures
 	// EXCEPTION_POINTERS for a minidump. Used by onTerminate when we don't
 	// already have exception pointers (signal/terminate path).
-	static int generateDumpFromCurrentContextFilter(EXCEPTION_POINTERS* p, ExceptionHandler* inst);
-	static void generateDumpFromCurrentContext(ExceptionHandler* inst)
+	// The dump itself is written later, after the text report (see onTerminate).
+	static int captureCurrentContextFilter(EXCEPTION_POINTERS* p);
+	static void captureCurrentContext()
 	{
 		__try {
 			RaiseException(CRASH_REPORT_SIGNAL_EXCEPTION, 0, 0, nullptr);
 		}
-		__except (generateDumpFromCurrentContextFilter(GetExceptionInformation(), inst)) {
-			// dump generated in filter
+		__except (captureCurrentContextFilter(GetExceptionInformation())) {
+			// context copied in filter
 		}
 	}
+
+	// Ends the process without running static destructors / atexit handlers,
+	// which could hang or crash after the report was written.
+	[[noreturn]] static void exitCrashedProcess()
+	{
+		TerminateProcess(GetCurrentProcess(), static_cast<UINT>(ExceptionHandler::getExitCode()));
+		for (;;) Sleep(INFINITE);
+	}
+
+	// Thread that faulted (differs from the owner when a stack-overflow worker reports).
+	static DWORD s_crashThreadId = 0;
+
+	// Losing threads (and the stack-overflow wait) park this long. The winner ends
+	// the process when done, so this is only a generous safety net for a wedged winner.
+	static const DWORD kLoserWaitMs = 120000;
+
+	[[noreturn]] static void waitForWinnerThenExit()
+	{
+		Sleep(kLoserWaitMs);
+		exitCrashedProcess();
+	}
+
+	// Text passed to ExceptionHandler::report(); empty for real crashes.
+	static char s_reportReason[512] = {};
 
 	extern "C" void abortHandle(int signal_number)
 	{
@@ -140,15 +167,21 @@ namespace CrashReport
 	static void writeExceptionInfo(std::ostream& s, EXCEPTION_POINTERS* p)
 	{
 		s << "------ Exception Information ------\n";
+		if (s_reportReason[0])
+			s << "  Exception Text:    " << s_reportReason << "\n";
 		if (!p || !p->ExceptionRecord)
 		{
-			s << "  No exception record available (terminate-handler path)\n";
+			if (!s_reportReason[0])
+				s << "  No exception record available (terminate-handler path)\n";
+			s << "\n";
 			return;
 		}
 
 		EXCEPTION_RECORD* rec = p->ExceptionRecord;
 		s << "  Exception Code:    0x" << std::hex << std::uppercase
-		  << rec->ExceptionCode << std::dec << " (" << exceptionCodeToString(rec->ExceptionCode) << ")\n";
+		  << rec->ExceptionCode << std::dec << " (" << (rec->ExceptionCode == CRASH_REPORT_SIGNAL_EXCEPTION && s_reportReason[0]
+			  ? "CRASH_REPORT_SIGNAL_EXCEPTION (ExceptionHandler::report())"
+			  : exceptionCodeToString(rec->ExceptionCode)) << ")\n";
 		s << "  Exception Flags:   0x" << std::hex << rec->ExceptionFlags << std::dec
 		  << (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE ? " (non-continuable)" : "") << "\n";
 		s << "  Exception Address: 0x" << std::hex << reinterpret_cast<uintptr_t>(rec->ExceptionAddress) << std::dec << "\n";
@@ -184,6 +217,59 @@ namespace CrashReport
 			s << "  (Chained inner exception present)\n";
 		}
 		s << "\n";
+	}
+
+	// Decode an MSVC C++ exception record (code 0xE06D7363) without rethrowing:
+	// ExceptionInformation = [magic, object, ThrowInfo, image base (x64 only)].
+	// ThrowInfo/CatchableTypeArray/CatchableType/TypeDescriptor are linked by
+	// 32-bit RVAs from the image base on x64 (base = 0 on x86 where they are
+	// absolute pointers, so `base + value` works for both).
+	// Fills the thrown type name and, when the type derives from std::exception,
+	// what(). Any bad pointer is swallowed by __try; returns false on failure.
+	// No objects with destructors in here (required for __try).
+	static bool decodeCxxException(const EXCEPTION_RECORD* rec, char* typeName, size_t typeCap,
+		char* what, size_t whatCap)
+	{
+		typeName[0] = what[0] = '\0';
+		ULONG_PTR base = 0;
+	#if defined(_WIN64)
+		if (rec->NumberParameters < 4) return false;
+		base = rec->ExceptionInformation[3];
+	#else
+		if (rec->NumberParameters < 3) return false;
+	#endif
+		struct CatchableType { unsigned props; int pType; int mdisp, pdisp, vdisp; int size; int copyFn; };
+		struct CatchableTypeArray { int count; int types[1]; };
+		struct ThrowInfoLayout { int attrs; int unwind; int compat; int catchableArray; };
+		bool ok = false;
+		__try
+		{
+			const ULONG_PTR obj = rec->ExceptionInformation[1];
+			const auto* ti = reinterpret_cast<const ThrowInfoLayout*>(rec->ExceptionInformation[2]);
+			const auto* cta = reinterpret_cast<const CatchableTypeArray*>(base + ti->catchableArray);
+			for (int i = 0; i < cta->count && i < 32; ++i)
+			{
+				const auto* ct = reinterpret_cast<const CatchableType*>(base + cta->types[i]);
+				// TypeDescriptor: { void* vftable; void* spare; char name[]; }
+				const char* name = reinterpret_cast<const char*>(base + ct->pType) + 2 * sizeof(void*);
+				if (i == 0)
+				{
+					strncpy_s(typeName, typeCap, name, _TRUNCATE);
+					ok = true;
+				}
+				if (strcmp(name, ".?AVexception@std@@") == 0 && ct->pdisp < 0) // pdisp >= 0: virtual base, not handled
+				{
+					const auto* ex = reinterpret_cast<const std::exception*>(obj + ct->mdisp);
+					const char* w = ex->what();
+					if (w) strncpy_s(what, whatCap, w, _TRUNCATE);
+					break;
+				}
+			}
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+		}
+		return ok;
 	}
 
 	// Print CPU register values from a CONTEXT structure (x64 only).
@@ -390,88 +476,117 @@ namespace CrashReport
 		return idx;
 	}
 
-	// Iterate every thread in the current process (except `excludeTid`) and
-	// dump a DbgHelp stack trace for each. Symbols must already be initialized.
+	// Walk one saved thread context. No locals with destructors so it can sit in __try.
+	static void walkSavedThread(std::ostream& s, HANDLE process, HANDLE thread, const CONTEXT& ctx, DWORD tid)
+	{
+		__try
+		{
+			if (walkThreadStackFromContext(s, process, thread, ctx) == 0)
+				s << "  (no frames)\n";
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			s << "  (exception while walking thread " << tid << ")\n";
+		}
+	}
+
+	// Saved state of the other threads. Static so nothing is allocated while
+	// threads are suspended. ponytail: 64 threads max, extra threads are skipped.
+	struct OtherThread
+	{
+		DWORD   tid;
+		HANDLE  handle;
+		DWORD   error;      // 0 = ok; else the GetLastError() of `failedStep`
+		const char* failedStep;
+		CONTEXT ctx;
+	};
+	static OtherThread s_otherThreads[64];
+
+	// Dump a DbgHelp stack trace for every thread in the process except
+	// `excludeTid`. Symbols must already be initialized.
+	//
+	// Phase 1 suspends each thread and only snapshots its CONTEXT (syscalls
+	// only: no heap, no loader, no DbgHelp), phase 2 resumes them all, phase 3
+	// walks and symbolizes. Symbolizing allocates and may take the loader lock;
+	// doing that while a thread is suspended deadlocks if the suspended thread
+	// owned the heap or loader lock. Ceiling: a thread runs again before its
+	// stack is walked, so its stack can have moved on from the saved context;
+	// frames may be stale or truncated (walking is guarded by __try).
 	static void writeAllOtherThreadsStacks(std::ostream& s, HANDLE process, DWORD excludeTid)
 	{
+		const DWORD pid = GetCurrentProcessId();
+		int count = 0;
+
+		// Phase 0: collect thread ids (the snapshot allocates; nothing suspended yet).
 		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
 		if (snap == INVALID_HANDLE_VALUE)
 		{
 			s << "  (CreateToolhelp32Snapshot failed: " << GetLastError() << ")\n";
 			return;
 		}
-
 		THREADENTRY32 te = {};
 		te.dwSize = sizeof(te);
-		const DWORD pid = GetCurrentProcessId();
-		int threadCount = 0;
-
 		if (Thread32First(snap, &te))
 		{
 			do {
-				if (te.dwSize < FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID))
+				if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
+					te.th32OwnerProcessID == pid && te.th32ThreadID != excludeTid &&
+					count < static_cast<int>(sizeof(s_otherThreads) / sizeof(s_otherThreads[0])))
 				{
-					te.dwSize = sizeof(te);
-					continue;
+					s_otherThreads[count++].tid = te.th32ThreadID;
 				}
-				if (te.th32OwnerProcessID != pid) { te.dwSize = sizeof(te); continue; }
-				if (te.th32ThreadID == excludeTid) { te.dwSize = sizeof(te); continue; }
-
-				DWORD tid = te.th32ThreadID;
-				s << "--- Thread " << tid << " ---\n";
-
-				HANDLE hThread = OpenThread(
-					THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
-					FALSE, tid);
-				if (!hThread)
-				{
-					s << "  (OpenThread failed: " << GetLastError() << ")\n\n";
-					te.dwSize = sizeof(te);
-					continue;
-				}
-
-				bool suspended = false;
-				__try
-				{
-					DWORD prev = SuspendThread(hThread);
-					if (prev == (DWORD)-1)
-					{
-						s << "  (SuspendThread failed: " << GetLastError() << ")\n";
-					}
-					else
-					{
-						suspended = true;
-						CONTEXT ctx = {};
-						ctx.ContextFlags = CONTEXT_FULL;
-						if (!GetThreadContext(hThread, &ctx))
-						{
-							s << "  (GetThreadContext failed: " << GetLastError() << ")\n";
-						}
-						else
-						{
-							int frames = walkThreadStackFromContext(s, process, hThread, ctx);
-							if (frames == 0)
-								s << "  (no frames)\n";
-						}
-					}
-				}
-				__except (EXCEPTION_EXECUTE_HANDLER)
-				{
-					s << "  (exception while walking thread " << tid << ")\n";
-				}
-
-				if (suspended) ResumeThread(hThread);
-				CloseHandle(hThread);
-				s << "\n";
-				++threadCount;
 				te.dwSize = sizeof(te);
 			} while (Thread32Next(snap, &te));
 		}
-
-		if (threadCount == 0)
-			s << "  (no other threads)\n";
-
 		CloseHandle(snap);
+
+		// Phase 1: suspend + snapshot context. Syscalls only.
+		for (int i = 0; i < count; ++i)
+		{
+			OtherThread& t = s_otherThreads[i];
+			t.error = 0;
+			t.failedStep = nullptr;
+			t.ctx.ContextFlags = CONTEXT_FULL;
+			t.handle = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, FALSE, t.tid);
+			if (!t.handle)
+			{
+				t.error = GetLastError(); t.failedStep = "OpenThread";
+			}
+			else if (SuspendThread(t.handle) == static_cast<DWORD>(-1))
+			{
+				t.error = GetLastError(); t.failedStep = "SuspendThread";
+			}
+			else if (!GetThreadContext(t.handle, &t.ctx))
+			{
+				t.error = GetLastError(); t.failedStep = "GetThreadContext";
+				ResumeThread(t.handle);
+			}
+			else
+			{
+				continue; // still suspended, resumed in phase 2
+			}
+		}
+
+		// Phase 2: resume everything that is still suspended.
+		for (int i = 0; i < count; ++i)
+			if (s_otherThreads[i].handle && !s_otherThreads[i].error)
+				ResumeThread(s_otherThreads[i].handle);
+
+		// Phase 3: symbolize.
+		for (int i = 0; i < count; ++i)
+		{
+			OtherThread& t = s_otherThreads[i];
+			s << "--- Thread " << t.tid << " ---\n";
+			if (t.error)
+				s << "  (" << t.failedStep << " failed: " << t.error << ")\n";
+			else
+				walkSavedThread(s, process, t.handle, t.ctx, t.tid);
+			s << "\n";
+			if (t.handle) CloseHandle(t.handle);
+		}
+
+		if (count == 0)
+			s << "  (no other threads)\n";
 	}
 
 	/// <summary>
@@ -484,13 +599,11 @@ namespace CrashReport
 		{
 			ExceptionHandler::onException(pExceptionPointers);
 		}
-		static void generateCrashDump(ExceptionHandler* inst, EXCEPTION_POINTERS* p)
+		// The stack-overflow worker takes over ownership of the crash.
+		static void takeOverCrash(DWORD faultingTid)
 		{
-			inst->generateCrashDump(p);
-		}
-		static void markInsideCrashHandler()
-		{
-			InterlockedExchange(&ExceptionHandler::s_insideCrashHandler, 1);
+			InterlockedExchange(&ExceptionHandler::s_crashOwnerTid, static_cast<long>(GetCurrentThreadId()));
+			s_crashThreadId = faultingTid;
 		}
 		static ExceptionHandler& getInstance()
 		{
@@ -512,10 +625,8 @@ namespace CrashReport
 	// Last C++ exception captured at the std::terminate entry point.
 	static std::exception_ptr s_capturedCxxException;
 
-	static int generateDumpFromCurrentContextFilter(EXCEPTION_POINTERS* p, ExceptionHandler* inst)
+	static int captureCurrentContextFilter(EXCEPTION_POINTERS* p)
 	{
-		ExeptionHandlerInternal::generateCrashDump(inst, p);
-
 		// Copy the exception info so it survives past the __except return.
 		if (p && p->ExceptionRecord) s_capturedRecord  = *p->ExceptionRecord;
 		if (p && p->ContextRecord)   s_capturedContext = *p->ContextRecord;
@@ -548,6 +659,10 @@ namespace CrashReport
 		// Reserve 256KB of guaranteed stack for the SEH filter so that
 		// stack overflow crashes can run the handler (DbgHelp + iostreams
 		// are stack-hungry) with sufficient room.
+		// Preload dbgcore.dll (MiniDumpWriteDump's backend) now, so the crash
+		// path never has to LoadLibrary while another thread may hold the loader lock.
+		LoadLibraryW(L"dbgcore.dll");
+
 		ULONG stackGuarantee = 256 * 1024;
 		SetThreadStackGuarantee(&stackGuarantee);
 
@@ -587,7 +702,7 @@ namespace CrashReport
 			{
 				_resetstkoflw();
 				ExeptionHandlerInternal::onException(p);
-				ExitProcess(1);
+				exitCrashedProcess();
 			}
 
 			if (code == STATUS_HEAP_CORRUPTION)
@@ -595,7 +710,7 @@ namespace CrashReport
 				// The process heap is known-broken. onException and everything
 				// below it must stay allocation-free; see generateCrashDump.
 				ExeptionHandlerInternal::onException(p);
-				ExitProcess(1);
+				exitCrashedProcess();
 			}
 
 			return EXCEPTION_CONTINUE_SEARCH;
@@ -645,10 +760,47 @@ namespace CrashReport
 		ExceptionHandler::onTerminate();
 	}
 
+	void ExceptionHandler::setExitCode(int code) { s_exitCode = code; }
+	int ExceptionHandler::getExitCode() { return s_exitCode; }
+	void ExceptionHandler::setTimestampedReportNames(bool enable) { s_timestampedNames = enable; }
+	const char* ExceptionHandler::getLastReportPath() { return instance().m_stackPath; }
+	const char* ExceptionHandler::getLastDumpPath() { return instance().m_dumpPath; }
+
+	void ExceptionHandler::report(const std::string& reason)
+	{
+		// Called from the callback (or otherwise while this thread owns the crash):
+		// the report is already written, just leave.
+		if (s_crashOwnerTid == static_cast<long>(GetCurrentThreadId()))
+			exitCrashedProcess();
+		if (!tryAcquireCrashLock())
+		{
+			waitForWinnerThenExit();
+		}
+		strncpy_s(s_reportReason, sizeof(s_reportReason), reason.empty() ? "(no reason given)" : reason.c_str(), _TRUNCATE);
+		captureCurrentContext();
+		onTerminate();
+	}
+
 	bool ExceptionHandler::tryAcquireCrashLock()
 	{
 		// Use InterlockedCompareExchange to ensure only one thread handles the crash
-		return InterlockedCompareExchange(&s_crashFlag, 1, 0) == 0;
+		if (InterlockedCompareExchange(&s_crashFlag, 1, 0) != 0)
+			return false;
+		InterlockedExchange(&s_crashOwnerTid, static_cast<long>(GetCurrentThreadId()));
+		s_crashThreadId = GetCurrentThreadId();
+		return true;
+	}
+
+	void ExceptionHandler::invokeCallback()
+	{
+		if (!m_exeptionCallback)
+			return;
+		try {
+			(*m_exeptionCallback)();
+		}
+		catch (...) {
+			// Prevent callback exceptions from interfering with crash handling
+		}
 	}
 
 	// Context shared with worker thread used for stack-overflow handling.
@@ -656,17 +808,19 @@ namespace CrashReport
 	{
 		EXCEPTION_POINTERS* pExceptionPointers;
 		HANDLE doneEvent;
+		DWORD faultingTid;
 	};
 
 	static DWORD WINAPI stackOverflowWorker(LPVOID param)
 	{
 		auto* ctx = static_cast<StackOverflowWorkerCtx*>(param);
-		ExceptionHandler& inst = ExeptionHandlerInternal::getInstance();
-		ExeptionHandlerInternal::generateCrashDump(&inst, ctx->pExceptionPointers);
-		// Mark already-in-handler so onTerminate doesn't try to generate another dump
-		ExeptionHandlerInternal::markInsideCrashHandler();
+		// Report the real exception (EXCEPTION_STACK_OVERFLOW + context) from this
+		// clean stack; the faulting thread stays parked in onException meanwhile.
+		ExeptionHandlerInternal::setLastExceptionPointers(ctx->pExceptionPointers);
+		// This thread now owns the crash, so onTerminate doesn't re-acquire the lock.
+		ExeptionHandlerInternal::takeOverCrash(ctx->faultingTid);
 		SetEvent(ctx->doneEvent);
-		// onTerminate doesn't return; it calls exit().
+		// onTerminate writes report + dump and doesn't return.
 		ExceptionHandler::terminate();
 		return 0;
 	}
@@ -679,12 +833,9 @@ namespace CrashReport
 		if (!tryAcquireCrashLock())
 		{
 			// Another thread is already reporting. Give it time to finish and
-			// call exit(), then leave — but never park forever: an unbounded
-			// Sleep here wedges the entire process if the winner dies before
-			// exiting, which is exactly how the stack-overflow worker can fail.
-			Sleep(10000);
-			ExitProcess(1);
-			return;
+			// end the process, then leave — but never park forever: an unbounded
+			// wait wedges the entire process if the winner dies before exiting.
+			waitForWinnerThenExit();
 		}
 
 		// Stack overflow needs a fresh thread with a clean stack — DbgHelp
@@ -698,6 +849,7 @@ namespace CrashReport
 			StackOverflowWorkerCtx ctx;
 			ctx.pExceptionPointers = pExceptionPointers;
 			ctx.doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+			ctx.faultingTid = GetCurrentThreadId();
 			HANDLE hThread = CreateThread(nullptr, 0, stackOverflowWorker, &ctx, 0, nullptr);
 			if (hThread)
 			{
@@ -705,23 +857,18 @@ namespace CrashReport
 				// exit()), so this is purely a safety net. An unbounded wait
 				// here means any stall in the worker hangs the crashing process
 				// forever — worse than shipping a partial report.
-				WaitForSingleObject(hThread, 30000);
+				WaitForSingleObject(hThread, kLoserWaitMs + 30000);
 				CloseHandle(hThread);
 			}
 			if (ctx.doneEvent) CloseHandle(ctx.doneEvent);
-			// If the worker exited, it already called exit(). Belt and braces:
-			ExitProcess(1);
+			// If the worker finished, the process is already gone. Belt and braces:
+			exitCrashedProcess();
 		}
 
-		ExceptionHandler& inst = ExceptionHandler::instance();
-		inst.generateCrashDump(pExceptionPointers);
-
 		// Save exception pointers so saveStackTrace can include the full
-		// crash context (registers, exception cause, etc.).
+		// crash context (registers, exception cause, etc.). Report and dump
+		// are written in onTerminate (this thread owns the crash, so it skips the lock).
 		s_lastExceptionPointers = pExceptionPointers;
-
-		// Mark that we're inside crash handler so onTerminate won't try to acquire lock again
-		InterlockedExchange(&s_insideCrashHandler, 1);
 		onTerminate();
 	}
 	[[noreturn]]
@@ -729,38 +876,48 @@ namespace CrashReport
 	{
 		//STACK_WATCHER_FUNC;
 
-		// Capture the active C++ exception immediately so we can include its
-		// what() message in the crash report. It must be done before any
-		// other call that could disturb the exception state.
-		s_capturedCxxException = std::current_exception();
-
-		// Only try to acquire lock if we're not already inside the crash handler
-		bool alreadyInHandler = (InterlockedCompareExchange(&s_insideCrashHandler, 1, 1) == 1);
+		// Only try to acquire the lock if this thread doesn't already own the crash
+		// (another thread being in the handler must not let us skip the lock).
+		const bool alreadyInHandler = (s_crashOwnerTid == static_cast<long>(GetCurrentThreadId()));
 		if (!alreadyInHandler && !tryAcquireCrashLock())
 		{
 			// Another thread is already reporting. Give it time to finish and
-			// call exit(), then leave — but never park forever: an unbounded
-			// Sleep here wedges the entire process if the winner dies before
-			// exiting, which is exactly how the stack-overflow worker can fail.
-			Sleep(10000);
-			ExitProcess(1);
+			// end the process, then leave; see the note in onException.
+			waitForWinnerThenExit();
 		}
+
+		// Capture the active C++ exception so we can include its what() message in
+		// the crash report. Only the lock winner may write it.
+		s_capturedCxxException = std::current_exception();
 
 		ExceptionHandler& inst = ExceptionHandler::instance();
 
-		// If we're not coming from onException, generate a dump using current context.
-		if (!alreadyInHandler)
-		{
-			generateDumpFromCurrentContext(&inst);
-			InterlockedExchange(&s_insideCrashHandler, 1);
-		}
+		// Decide the file names once per crash, here on the reporting thread's
+		// (possibly clean) stack, so dump and text share the timestamp.
+		if (s_timestampedNames)
+			inst.applyTimestampedPaths();
 
-		
+		// If we're not coming from onException, capture the current context.
+		if (!alreadyInHandler)
+			captureCurrentContext();
 
 		// Note: don't consume std::current_exception() here — saveStackTrace()
 		// reads it to include the what() message in the report.
 
-		inst.saveStackTrace(s_lastExceptionPointers);
+		// Text report FIRST, dump second: MiniDumpWriteDump suspends every thread
+		// and can hang forever if one of them held a lock it needs. The report
+		// must already be on disk by then. Exception: with a corrupt heap the rich
+		// report may fail-fast the process, so there the (allocation-free) minimal
+		// report is written, then the dump, then the rich report.
+		// Stack overflow gets the same order: the rich report can block on a heap
+		// lock the faulting thread held, and the losing-thread timeouts must not
+		// cost us the dump.
+		const DWORD code = (s_lastExceptionPointers && s_lastExceptionPointers->ExceptionRecord)
+			? s_lastExceptionPointers->ExceptionRecord->ExceptionCode : 0;
+		const bool dumpFirst = code == STATUS_HEAP_CORRUPTION || code == EXCEPTION_STACK_OVERFLOW;
+		inst.saveStackTrace(s_lastExceptionPointers, dumpFirst);
+		if (!dumpFirst)
+			inst.generateCrashDump(s_lastExceptionPointers);
 
 		// Flush all output streams
 		std::fflush(stdout);
@@ -768,18 +925,15 @@ namespace CrashReport
 		std::cout.flush();
 		std::cerr.flush();
 
+		inst.invokeCallback();
 
-		if (inst.m_exeptionCallback)
-		{
-			try {
-				(*inst.m_exeptionCallback)();
-			}
-			catch (...) {
-				// Prevent callback exceptions from interfering with crash handling
-			}
-		}
+		// TerminateProcess drops buffered output the callback wrote to stdio.
+		std::fflush(stdout);
+		std::fflush(stderr);
+		std::cout.flush();
+		std::cerr.flush();
 
-		exit(1);
+		exitCrashedProcess();
 	}
 
 	void ExceptionHandler::onPureCall()
@@ -787,14 +941,11 @@ namespace CrashReport
 		if (!tryAcquireCrashLock())
 		{
 			// Bounded park, then leave; see the note in onException.
-			Sleep(10000);
-			ExitProcess(1);
+			waitForWinnerThenExit();
 		}
 
 		std::fprintf(stderr, "Pure virtual function call detected\n");
-		ExceptionHandler& inst = ExceptionHandler::instance();
-		generateDumpFromCurrentContext(&inst);
-		InterlockedExchange(&s_insideCrashHandler, 1);
+		captureCurrentContext();
 		onTerminate();
 	}
 
@@ -809,29 +960,25 @@ namespace CrashReport
 		if (!tryAcquireCrashLock())
 		{
 			// Bounded park, then leave; see the note in onException.
-			Sleep(10000);
-			ExitProcess(1);
+			waitForWinnerThenExit();
 		}
 
 		std::fprintf(stderr, "Invalid parameter detected in function %S\n", function ? function : L"unknown");
-		ExceptionHandler& inst = ExceptionHandler::instance();
-		generateDumpFromCurrentContext(&inst);
-		InterlockedExchange(&s_insideCrashHandler, 1);
+		captureCurrentContext();
 		onTerminate();
 	}
 
 	void ExceptionHandler::onNewFailure()
 	{
+		// Nested allocation failures while reporting must throw bad_alloc (caught
+		// by the __except in saveStackTrace) instead of re-entering this handler.
+		std::set_new_handler(nullptr);
 		if (!tryAcquireCrashLock())
-		{
-			// Bounded park, then leave; see the note in onException.
-			Sleep(10000);
-			ExitProcess(1);
-		}
+			waitForWinnerThenExit();
 
 		std::fprintf(stderr, "Memory allocation failure: new handler called\n");
-		ExceptionHandler::instance().saveStackTrace();
-		exit(1);
+		captureCurrentContext();
+		onTerminate();
 	}
 
 	void ExceptionHandler::generateCrashDump(EXCEPTION_POINTERS* pExceptionPointers)
@@ -850,12 +997,13 @@ namespace CrashReport
 
 		if (hDumpFile != INVALID_HANDLE_VALUE) {
 			MINIDUMP_EXCEPTION_INFORMATION minidumpInfo;
-			minidumpInfo.ThreadId = GetCurrentThreadId();
+			minidumpInfo.ThreadId = s_crashThreadId;
 			minidumpInfo.ExceptionPointers = (EXCEPTION_POINTERS*)pExceptionPointers;
 			minidumpInfo.ClientPointers = FALSE;
 
-			// Write the dump
-			MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hDumpFile, MiniDumpNormal, &minidumpInfo, NULL, NULL);
+			// Write the dump (always after the text report, see onTerminate)
+			MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), hDumpFile, MiniDumpNormal,
+				pExceptionPointers ? &minidumpInfo : NULL, NULL, NULL);
 
 			CloseHandle(hDumpFile);
 		}
@@ -916,11 +1064,12 @@ namespace CrashReport
 		w.str("================================================================\r\n");
 		w.str("                  CRASH REPORT (MINIMAL)\r\n");
 		w.str("================================================================\r\n");
-		w.str("The full report could not be produced - the process heap was\r\n");
-		w.str("unusable. Addresses below are unsymbolicated; load the .dmp\r\n");
+		w.str("The full report was not produced (e.g. the process heap was\r\n");
+		w.str("unusable, or it did not finish). Addresses below are unsymbolicated; load the .dmp\r\n");
 		w.str("next to this file in a debugger to resolve them.\r\n\r\n");
 
-		w.str("Crashed Thread ID:   "); w.dec(GetCurrentThreadId()); w.str("\r\n");
+		w.str("Crashed Thread ID:   "); w.dec(s_crashThreadId); w.str("\r\n");
+		if (s_reportReason[0]) { w.str("Exception Text:      "); w.str(s_reportReason); w.str("\r\n"); }
 
 		if (pExceptionPointers && pExceptionPointers->ExceptionRecord)
 		{
@@ -951,12 +1100,14 @@ namespace CrashReport
 		CloseHandle(file);
 	}
 
-	void ExceptionHandler::saveStackTrace(EXCEPTION_POINTERS* pExceptionPointers)
+	void ExceptionHandler::saveStackTrace(EXCEPTION_POINTERS* pExceptionPointers, bool dumpBeforeRichReport)
 	{
 		// Write the allocation-free report first. If the rich report below
 		// succeeds it overwrites this file; if the heap is too broken for STL or
 		// DbgHelp, this is what survives. Previously that case produced nothing.
 		saveMinimalStackTrace(pExceptionPointers);
+		if (dumpBeforeRichReport)
+			generateCrashDump(pExceptionPointers);
 
 		// The rich body allocates, so a corrupt heap can fault or fastfail
 		// inside it. Contain that here rather than losing the whole report.
@@ -982,7 +1133,7 @@ namespace CrashReport
 		stream << "                       CRASH REPORT\n";
 		stream << "================================================================\n";
 		stream << "Timestamp:           " << getCurrentDateTime() << "\n";
-		stream << "Crashed Thread ID:   " << GetCurrentThreadId() << "\n";
+		stream << "Crashed Thread ID:   " << s_crashThreadId << "\n";
 
 		if (s_abortSignal != 0)
 			stream << "Signal:              " << s_abortSignal
@@ -1041,6 +1192,25 @@ namespace CrashReport
 			}
 			stream << "\n";
 		}
+		else if (pExceptionPointers && pExceptionPointers->ExceptionRecord &&
+			pExceptionPointers->ExceptionRecord->ExceptionCode == 0xE06D7363)
+		{
+			// Uncaught C++ exception that reached the unhandled exception filter:
+			// there is no active exception to rethrow, so decode the record.
+			char typeName[256], what[512];
+			stream << "------ C++ Exception ------\n";
+			if (decodeCxxException(pExceptionPointers->ExceptionRecord, typeName, sizeof(typeName), what, sizeof(what)))
+			{
+				stream << "  Type:    " << typeName << "\n";
+				if (what[0])
+					stream << "  what():  " << what << "\n";
+				else
+					stream << "  (not derived from std::exception)\n";
+			}
+			else
+				stream << "  (could not decode exception record)\n";
+			stream << "\n";
+		}
 
 		// === CPU registers at crash ===
 		if (pExceptionPointers && pExceptionPointers->ContextRecord)
@@ -1078,10 +1248,28 @@ namespace CrashReport
 			if (!searchPath.empty()) searchPath += ";";
 			searchPath += ntSymPath;
 		}
-		SymInitialize(process, searchPath.empty() ? NULL : searchPath.c_str(), TRUE);
+		// SymInitialize can fail under DLL load/unload churn (module enumeration
+		// races). Retry; the last attempt defers module loading and refreshes.
+		bool symOk = false;
+		DWORD symErr = 0;
+		for (int attempt = 0; attempt < 3 && !symOk; ++attempt)
+		{
+			const BOOL invade = attempt < 2;
+			symOk = SymInitialize(process, searchPath.empty() ? NULL : searchPath.c_str(), invade) != FALSE;
+			if (symOk && !invade)
+				symOk = SymRefreshModuleList(process) != FALSE;
+			if (!symOk)
+			{
+				symErr = GetLastError();
+				SymCleanup(process);
+				Sleep(20);
+			}
+		}
 
 		stream << "------ Stack Trace (DbgHelp) ------\n";
-		stream << "Thread ID: " << GetCurrentThreadId() << "\n";
+		if (!symOk)
+			stream << "(SymInitialize failed: " << symErr << " - function names may be missing)\n";
+		stream << "Thread ID: " << s_crashThreadId << "\n";
 
 		if (pExceptionPointers && pExceptionPointers->ContextRecord)
 		{
@@ -1179,15 +1367,33 @@ namespace CrashReport
 
 		// Truncation means we cannot form a valid path; leave the buffers empty
 		// so the handler skips the write rather than writing somewhere wrong.
-		if (m_crashExportPath.size() + exeName.size() + sizeof("\\_stack.txt") > MAX_PATH)
+		// Margin covers the timestamped form "_yyyyMMdd-HHmmss_<pid>_stack.txt".
+		if (m_crashExportPath.size() + exeName.size() + 48 > MAX_PATH)
 			return;
 
 		strncpy_s(m_exportDir, m_crashExportPath.c_str(), _TRUNCATE);
+		strncpy_s(m_exeName, exeName.c_str(), _TRUNCATE);
 
 		const std::string dump  = m_crashExportPath + "\\" + exeName + ".dmp";
 		const std::string stack = m_crashExportPath + "\\" + exeName + "_stack.txt";
 		strncpy_s(m_dumpPath,  dump.c_str(),  _TRUNCATE);
 		strncpy_s(m_stackPath, stack.c_str(), _TRUNCATE);
+	}
+
+	// Called once per crash (from tryAcquireCrashLock) when timestamped names are
+	// enabled. Allocation-free: fixed buffers, _snprintf_s with _TRUNCATE (does not
+	// raise the invalid-parameter handler on truncation).
+	void ExceptionHandler::applyTimestampedPaths()
+	{
+		if (m_dumpPath[0] == '\0')
+			return;
+		SYSTEMTIME t;
+		GetLocalTime(&t);
+		char stamp[64];
+		_snprintf_s(stamp, sizeof(stamp), _TRUNCATE, "%04u%02u%02u-%02u%02u%02u_%lu",
+			t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, GetCurrentProcessId());
+		_snprintf_s(m_dumpPath, kPathSize, _TRUNCATE, "%s\\%s_%s.dmp", m_exportDir, m_exeName, stamp);
+		_snprintf_s(m_stackPath, kPathSize, _TRUNCATE, "%s\\%s_%s_stack.txt", m_exportDir, m_exeName, stamp);
 	}
 
 	LONG WINAPI ExceptionHandlerCallback(EXCEPTION_POINTERS* pExceptionPointers)

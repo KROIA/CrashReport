@@ -23,6 +23,8 @@ machine.
 | `bufferoverrun` | Out-of-range stack array write | SEH |
 | `multithread` | Three threads crash simultaneously | SEH + atomic crash lock |
 | `nested` | Crash deep in a call chain | SEH |
+| `report` | `ExceptionHandler::report("fatal message x")` | explicit call |
+| `exitcode` | `setExitCode(42)`, then null dereference | SEH; process exit code is 42 |
 
 ## Detailed scenarios
 
@@ -60,8 +62,9 @@ Special handling:
 1. `setup()` calls `SetThreadStackGuarantee(256 KB)` so a stack page is
    reserved exclusively for the SEH filter.
 2. The SEH filter calls `_resetstkoflw()` to restore the guard page.
-3. The minidump is generated on a freshly created worker thread that has
-   its own clean stack.
+3. The report (code `EXCEPTION_STACK_OVERFLOW`, taken from the original
+   exception record) and then the minidump are written on a freshly created
+   worker thread that has its own clean stack.
 
 ### exception — Uncaught C++ exception
 
