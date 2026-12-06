@@ -60,6 +60,9 @@ namespace CrashReport
 	// Thread that faulted (differs from the owner when a stack-overflow worker reports).
 	static DWORD s_crashThreadId = 0;
 
+	// True while the user's exception callback runs (on the crash-owning thread).
+	static volatile bool s_inCallback = false;
+
 	// Losing threads (and the stack-overflow wait) park this long. The winner ends
 	// the process when done, so this is only a generous safety net for a wedged winner.
 	static const DWORD kLoserWaitMs = 120000;
@@ -214,10 +217,12 @@ namespace CrashReport
 			s << "  (See \"C++ Exception\" section below for what() message if available)\n";
 		}
 
-		// If chained inner exception is present, note it.
-		if (rec->ExceptionRecord)
+		// Chained inner exception (null for almost all crashes).
+		if (const EXCEPTION_RECORD* inner = rec->ExceptionRecord)
 		{
-			s << "  (Chained inner exception present)\n";
+			s << "  Chained Exception: 0x" << std::hex << std::uppercase << inner->ExceptionCode << std::dec
+			  << " (" << exceptionCodeToString(inner->ExceptionCode) << ") at 0x"
+			  << std::hex << reinterpret_cast<uintptr_t>(inner->ExceptionAddress) << std::dec << "\n";
 		}
 		s << "\n";
 	}
@@ -443,6 +448,26 @@ namespace CrashReport
 		s << "\n";
 	}
 
+	// Stack copy of the thread being walked (taken while it was suspended), so the
+	// walk sees the stack as it was at the saved context even though the thread runs again.
+	static const BYTE*     s_walkCopy = nullptr;
+	static DWORD64         s_walkBase = 0;
+	static SIZE_T          s_walkLen = 0;
+
+	static BOOL WINAPI readStackMemory(HANDLE process, DWORD64 addr, PVOID buf, DWORD size, LPDWORD read)
+	{
+		if (addr >= s_walkBase && addr - s_walkBase <= s_walkLen && size <= s_walkLen - (addr - s_walkBase))
+		{
+			memcpy(buf, s_walkCopy + (addr - s_walkBase), size);
+			if (read) *read = size;
+			return TRUE;
+		}
+		SIZE_T n = 0;
+		BOOL ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(addr), buf, size, &n);
+		if (read) *read = static_cast<DWORD>(n);
+		return ok;
+	}
+
 	// Walk the stack of `thread` (already opened, owned by caller) using the
 	// supplied CONTEXT and write frames to `s`. Returns the number of frames
 	// emitted. Does not suspend/resume the thread — caller controls lifecycle.
@@ -470,11 +495,13 @@ namespace CrashReport
 		int idx = 0;
 		while (idx < MAX_FRAMES &&
 			StackWalk64(machine, process, thread, &frame, &ctx,
-				NULL, SymFunctionTableAccess64, SymGetModuleBase64, NULL))
+				readStackMemory, SymFunctionTableAccess64, SymGetModuleBase64, NULL))
 		{
 			if (frame.AddrPC.Offset == 0) break;
 			writeStackFrame(s, process, frame.AddrPC.Offset, idx);
 			++idx;
+			// PC in no known module (e.g. a DLL unloaded meanwhile): no unwind data, the rest would be garbage.
+			if (!SymGetModuleBase64(process, frame.AddrPC.Offset)) break;
 		}
 		return idx;
 	}
@@ -493,6 +520,12 @@ namespace CrashReport
 		}
 	}
 
+#if defined(_M_X64) || defined(_M_AMD64)
+	#define SAVED_SP(ctx) static_cast<DWORD64>((ctx).Rsp)
+#else
+	#define SAVED_SP(ctx) static_cast<DWORD64>((ctx).Esp)
+#endif
+
 	// Saved state of the other threads. Static so nothing is allocated while
 	// threads are suspended. ponytail: 64 threads max, extra threads are skipped.
 	struct OtherThread
@@ -502,8 +535,14 @@ namespace CrashReport
 		DWORD   error;      // 0 = ok; else the GetLastError() of `failedStep`
 		const char* failedStep;
 		CONTEXT ctx;
+		SIZE_T  copyLen;    // bytes of stack copied, starting at the saved Rsp/Esp
 	};
-	static OtherThread s_otherThreads[64];
+	static const int    kMaxOtherThreads = 64;
+	static const SIZE_T kStackCopyMax = 64 * 1024;
+	static OtherThread s_otherThreads[kMaxOtherThreads];
+	// kMaxOtherThreads * kStackCopyMax, VirtualAlloc'd in setup() (pages are only
+	// committed to physical memory when written).
+	static BYTE* s_stackCopies = nullptr;
 
 	// Dump a DbgHelp stack trace for every thread in the process except
 	// `excludeTid`. Symbols must already be initialized.
@@ -512,9 +551,9 @@ namespace CrashReport
 	// only: no heap, no loader, no DbgHelp), phase 2 resumes them all, phase 3
 	// walks and symbolizes. Symbolizing allocates and may take the loader lock;
 	// doing that while a thread is suspended deadlocks if the suspended thread
-	// owned the heap or loader lock. Ceiling: a thread runs again before its
-	// stack is walked, so its stack can have moved on from the saved context;
-	// frames may be stale or truncated (walking is guarded by __try).
+	// owned the heap or loader lock. A thread runs again before its stack is walked, so
+	// phase 1 also copies its stack (up to 64 KB from SP) and phase 3 walks that copy.
+	// Frames beyond the copy are read live (walking is guarded by __try).
 	static void writeAllOtherThreadsStacks(std::ostream& s, HANDLE process, DWORD excludeTid)
 	{
 		const DWORD pid = GetCurrentProcessId();
@@ -534,7 +573,7 @@ namespace CrashReport
 			do {
 				if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID) &&
 					te.th32OwnerProcessID == pid && te.th32ThreadID != excludeTid &&
-					count < static_cast<int>(sizeof(s_otherThreads) / sizeof(s_otherThreads[0])))
+					count < kMaxOtherThreads)
 				{
 					s_otherThreads[count++].tid = te.th32ThreadID;
 				}
@@ -549,6 +588,7 @@ namespace CrashReport
 			OtherThread& t = s_otherThreads[i];
 			t.error = 0;
 			t.failedStep = nullptr;
+			t.copyLen = 0;
 			t.ctx.ContextFlags = CONTEXT_FULL;
 			t.handle = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION, FALSE, t.tid);
 			if (!t.handle)
@@ -566,6 +606,21 @@ namespace CrashReport
 			}
 			else
 			{
+				// Copy the stack (Rsp up to the end of its committed region, capped) while
+				// the thread is frozen. VirtualQuery/ReadProcessMemory: syscalls, no heap.
+				t.copyLen = 0;
+				const DWORD64 sp = SAVED_SP(t.ctx);
+				MEMORY_BASIC_INFORMATION mbi;
+				if (s_stackCopies && VirtualQuery(reinterpret_cast<LPCVOID>(sp), &mbi, sizeof(mbi)) &&
+					mbi.State == MEM_COMMIT)
+				{
+					SIZE_T len = reinterpret_cast<DWORD64>(mbi.BaseAddress) + mbi.RegionSize - sp;
+					if (len > kStackCopyMax) len = kStackCopyMax;
+					SIZE_T got = 0;
+					if (ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(sp),
+						s_stackCopies + static_cast<SIZE_T>(i) * kStackCopyMax, len, &got))
+						t.copyLen = got;
+				}
 				continue; // still suspended, resumed in phase 2
 			}
 		}
@@ -583,7 +638,13 @@ namespace CrashReport
 			if (t.error)
 				s << "  (" << t.failedStep << " failed: " << t.error << ")\n";
 			else
+			{
+				s_walkCopy = s_stackCopies + static_cast<SIZE_T>(i) * kStackCopyMax;
+				s_walkBase = SAVED_SP(t.ctx);
+				s_walkLen = t.copyLen;
 				walkSavedThread(s, process, t.handle, t.ctx, t.tid);
+				s_walkLen = 0;
+			}
 			s << "\n";
 			if (t.handle) CloseHandle(t.handle);
 		}
@@ -665,6 +726,8 @@ namespace CrashReport
 		// Preload dbgcore.dll (MiniDumpWriteDump's backend) now, so the crash
 		// path never has to LoadLibrary while another thread may hold the loader lock.
 		LoadLibraryW(L"dbgcore.dll");
+		s_stackCopies = static_cast<BYTE*>(VirtualAlloc(nullptr, kMaxOtherThreads * kStackCopyMax,
+			MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)); // other-thread stack copies, see writeAllOtherThreadsStacks
 		GetModuleFileNameW(NULL, s_exePathW, MAX_PATH); // for the dump helper relaunch
 
 		ULONG stackGuarantee = 256 * 1024;
@@ -799,12 +862,14 @@ namespace CrashReport
 	{
 		if (!m_exeptionCallback)
 			return;
+		s_inCallback = true;
 		try {
 			(*m_exeptionCallback)();
 		}
 		catch (...) {
 			// Prevent callback exceptions from interfering with crash handling
 		}
+		s_inCallback = false;
 	}
 
 	// Context shared with worker thread used for stack-overflow handling.
@@ -883,7 +948,11 @@ namespace CrashReport
 		// Only try to acquire the lock if this thread doesn't already own the crash
 		// (another thread being in the handler must not let us skip the lock).
 		const bool alreadyInHandler = (s_crashOwnerTid == static_cast<long>(GetCurrentThreadId()));
-		if (!alreadyInHandler && !tryAcquireCrashLock())
+		// Entered (terminate(), std::terminate, ...) from inside the exception callback:
+		// the report is already written, just leave.
+		if (alreadyInHandler && s_inCallback)
+			exitCrashedProcess();
+		if (!alreadyInHandler &&!tryAcquireCrashLock())
 		{
 			// Another thread is already reporting. Give it time to finish and
 			// end the process, then leave; see the note in onException.

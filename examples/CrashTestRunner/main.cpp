@@ -74,7 +74,7 @@ int main(int argc, char* argv[])
 	std::cout << "\n========================================\n";
 	std::cout << "Running crash test: " << testName << "\n";
 	std::cout << "========================================\n\n";
-	std::cout << "Crash dumps will be saved to: crashFiles_test/\n\n";
+	std::cout << "Crash dumps will be saved to: test_crashFiles/\n\n";
 
 	if (testName == "null")
 		testNullPointer();
@@ -245,7 +245,7 @@ __declspec(noinline) void testAccessViolation()
 {
 	STACK_WATCHER_FUNC;
 	std::cout << "Testing access violation...\n";
-	int* ptr = (int*)0xDEADBEEF;
+	int* ptr = (int*)(uintptr_t)0xDEADBEEF;
 	*ptr = 42;  // CRASH: ACCESS_VIOLATION
 }
 

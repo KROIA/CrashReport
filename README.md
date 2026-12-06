@@ -211,5 +211,6 @@ Alex Krieg
 
 | Version | Date | Notes |
 |---|---|---|
+| [1.3.1](changelogs/1.3.1.md) | 2026-12-06 | Crash dump from a helper process (no loader-lock hang), stable other-thread stacks, loader-churn stress test |
 | [1.3.0](changelogs/1.3.0.md) | 2026-12-05 | Report before dump (no loader-lock hang), what() of uncaught C++ exceptions, stack-overflow code, configurable exit code via TerminateProcess, timestamped report names, ExceptionHandler::report() |
 | [1.2.0](changelogs/1.2.0.md) | 2026-12-01 | Survives heap corruption, all-thread stack traces, Qt 5/6, no `<windows.h>` in public headers (breaking) |

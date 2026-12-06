@@ -18,7 +18,7 @@ foreach ($s in "loaderchurn", "loaderchurnabort") {
         $times += $sw.Elapsed.TotalSeconds
         $stack = "test_crashFiles\CrashTestRunner.exe_stack.txt"
         $dmp = Get-ChildItem test_crashFiles -Filter *.dmp -ErrorAction SilentlyContinue | Select-Object -First 1
-        $symbolized = (Test-Path $stack) -and (Select-String -Path $stack -Pattern "CrashTestRunner!(loaderChurn|testLoaderChurn)|ntdll!RtlUserThreadStart" -Quiet)
+        $symbolized = (Test-Path $stack) -and (Select-String -Path $stack -Pattern "CrashTestRunner!(loaderChurn|testLoaderChurn)|ntdll!RtlUserThreadStart" -Quiet) -and -not (Select-String -Path $stack -Pattern '\?!<unknown> \+ 0x0 \(0x[0-9A-Fa-f]{13,}\)' -Quiet)
         if (-not $hung -and $symbolized -and $dmp -and $dmp.Length -gt 0) { $pass++ }
         else { $fail++; Write-Host "FAIL $s run ${i}: hung=$hung stack=$symbolized dmp=$([bool]$dmp)"
                if (Test-Path $stack) { Copy-Item $stack "fail_${s}_$i.txt" } }
